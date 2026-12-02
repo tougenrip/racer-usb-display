@@ -1,0 +1,25 @@
+[Unit]
+Description=RACERTECH USB display driver (racerd)
+Documentation=file:///usr/share/doc/racer-usb-display/README.md
+After=systemd-modules-load.service systemd-udevd.service
+
+[Service]
+Type=simple
+# evdi provides the virtual monitors; harmless if it is already loaded
+ExecStartPre=-/usr/sbin/modprobe evdi
+ExecStart=/usr/bin/racerd
+Restart=on-failure
+RestartSec=2
+# racerd powers the screens off on SIGTERM
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+# It only needs USB devices, the evdi DRM nodes and the evdi sysfs controls.
+StateDirectory=racerd
+ProtectHome=yes
+ProtectSystem=full
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

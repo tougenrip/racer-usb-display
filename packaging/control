@@ -1,0 +1,17 @@
+Package: racer-usb-display
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: racer-usb-display local build <root@localhost>
+Installed-Size: @SIZE@
+Depends: evdi-dkms (>= 1.14), libevdi1 (>= 1.14), libusb-1.0-0 (>= 2:1.0.24), libjpeg-turbo8 | libjpeg62-turbo, libc6
+Section: misc
+Priority: optional
+Description: driver for RACERTECH "USB DISP" portable/dual screens (34c7:2114)
+ Makes RACERTECH USB screens work as normal monitors on Linux. The vendor only
+ ships Windows and macOS drivers; this one was written from their protocol.
+ .
+ A root service (racerd) creates an evdi virtual monitor for every screen that
+ is plugged in, using the screen's own EDID, and streams the picture to it as
+ JPEG tiles. Screens can be plugged and unplugged at any time. Arrange, rotate
+ or mirror them in your desktop's display settings; quality options live in
+ /etc/racerd.conf.

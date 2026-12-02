@@ -1,0 +1,728 @@
+/* racerd: makes RACERTECH USB DISP screens (34c7:2114) real monitors on Linux.
+ * Runs as a root system service. Each USB screen that is plugged in gets an evdi virtual connector
+ * carrying the screen's own EDID; the desktop renders into it, and changed 32x8 tiles are
+ * JPEG-encoded and sent over USB. Screens can be plugged and unplugged at any time.
+ * SIGTERM/SIGINT power the screens off. Protocol: docs/PROTOCOL.md */
+#include <ctype.h>
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <evdi_lib.h>
+#include <libusb-1.0/libusb.h>
+#include "racer_enc.h"
+
+#define VID 0x34C7
+#define PID 0x2114
+#define IFACE 0
+#define EP_OUT 0x01
+#define MAX_SCREENS 8
+#define MAX_EVDI 32 /* /dev/dri/cardN indices scanned for evdi devices */
+#define CONF_PATH "/etc/racerd.conf"
+#define STATE_PATH "/var/lib/racerd/ports" /* see load_assignments() */
+#ifndef RACERD_VERSION
+#define RACERD_VERSION "dev"
+#endif
+#define OUT_CAP (8u << 20)
+#define FRAME_NS 16666667L /* ~60 fps cap */
+
+struct screen {
+    char name[32]; /* USB port path, e.g. "1-11.1": stable across replugs */
+    libusb_device *dev;
+    libusb_device_handle *usb;
+    pthread_t th;
+    evdi_handle ev;
+    int evdi_idx; /* index of our evdi device (valid while ev is open) */
+    unsigned char edid[256];
+    int edid_len;
+    struct racer_enc *enc;
+    uint8_t *fb, *outb[2]; /* encode into one while the sender thread pushes the other */
+    int w, h, powered, waiting, dead, settling;
+    /* Cursor: GNOME puts it on a cursor plane, and moving it alone causes no frame damage, so we get
+     * it as evdi cursor events and draw it ourselves just for encoding (fb itself stays clean). */
+    uint32_t *cur, *under; /* ARGB8888 image (premultiplied), saved pixels underneath */
+    int cur_w, cur_h, cur_x, cur_y, cur_on, cur_dirty;
+    struct timespec st_start; /* stats() */
+    int st_frames, st_lo;
+    double st_enc, st_usb;
+    size_t st_bytes;
+    /* sender thread: one frame in flight at a time */
+    pthread_t tx_th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int out_idx, tx_idx, tx_busy, tx_rc, tx_quit;
+    int dev_q; /* quality table the screen currently has */
+    size_t tx_len;
+    struct evdi_rect rects[16];
+};
+
+static struct screen *screens[MAX_SCREENS]; /* slots; owned by the main thread */
+static int quality = 95, motion_quality = 60, verbose;
+static volatile sig_atomic_t stop;
+
+static int ctrl(struct screen *s, uint8_t type, uint8_t req, uint16_t val, unsigned char *buf, uint16_t len)
+{
+    return libusb_control_transfer(s->usb, type, req, val, IFACE, buf, len, 1000);
+}
+
+static void set_resolution(struct screen *s, int w, int h)
+{
+    unsigned char b[4] = {w & 0xFF, w >> 8, h & 0xFF, h >> 8};
+    if (ctrl(s, 0x41, 0x81, 0, b, 4) != 4)
+        fprintf(stderr, "screen %s: SetResolution %dx%d failed\n", s->name, w, h);
+}
+
+static int wait_idle(struct screen *s);
+
+static void power_on(struct screen *s)
+{
+    wait_idle(s);
+    unsigned char st[2] = {1, 1}, dqt[138];
+    for (int i = 0; i < 50 && ctrl(s, 0xC1, 0x40, 0, st, 2) >= 1 && st[0]; i++)
+        usleep(20000);
+    racer_dqt_payload(dqt, quality);
+    if (ctrl(s, 0x41, 0x83, 1, dqt, sizeof dqt) != sizeof dqt)
+        fprintf(stderr, "screen %s: SetQuantTable failed\n", s->name);
+    s->dev_q = quality;
+    set_resolution(s, s->w, s->h);
+    usleep(300000); /* a panel that's just waking up stalls the first bulk write */
+    s->powered = 1;
+    racer_enc_reset(s->enc); /* both screen buffers unknown: next two frames go out whole */
+    printf("screen %s: on, %dx%d\n", s->name, s->w, s->h);
+}
+
+static void power_off(struct screen *s)
+{
+    if (!s->powered)
+        return;
+    wait_idle(s);
+    set_resolution(s, 0, 0);
+    s->powered = 0;
+    printf("screen %s: off\n", s->name);
+}
+
+/* Visit the on-screen part of the cursor rectangle: draw=1 saves what's under it and blends the
+ * cursor in, draw=0 puts the saved pixels back. */
+static void cursor_pass(struct screen *s, int draw)
+{
+    if (!s->cur || !s->cur_on)
+        return;
+    for (int cy = 0; cy < s->cur_h; cy++) {
+        int y = s->cur_y + cy;
+        if (y < 0 || y >= s->h)
+            continue;
+        for (int cx = 0; cx < s->cur_w; cx++) {
+            int x = s->cur_x + cx;
+            if (x < 0 || x >= s->w)
+                continue;
+            uint32_t *dst = (uint32_t *)s->fb + (size_t)y * s->w + x, *sav = s->under + cy * s->cur_w + cx;
+            if (!draw) {
+                *dst = *sav;
+                continue;
+            }
+            *sav = *dst;
+            uint32_t c = s->cur[cy * s->cur_w + cx], a = c >> 24, d = *dst, out = 0;
+            for (int sh = 0; sh < 24; sh += 8) /* premultiplied: out = src + dst * (1 - a) */
+                out |= ((((c >> sh) & 0xFF) + ((d >> sh) & 0xFF) * (255 - a) / 255) & 0xFF) << sh;
+            *dst = out;
+        }
+    }
+}
+
+static double ms_since(const struct timespec *a)
+{
+    struct timespec b;
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return (b.tv_sec - a->tv_sec) * 1e3 + (b.tv_nsec - a->tv_nsec) / 1e6;
+}
+
+/* Once a second while busy: frames sent, average encode and USB time, data rate. */
+static void stats(struct screen *s, double enc_ms, size_t len, int q)
+{
+    if (!verbose)
+        return;
+    s->st_frames++, s->st_enc += enc_ms, s->st_bytes += len, s->st_lo += q < quality;
+    double span = ms_since(&s->st_start);
+    if (span < 1000)
+        return;
+    pthread_mutex_lock(&s->mu);
+    double usb = s->st_usb;
+    s->st_usb = 0;
+    pthread_mutex_unlock(&s->mu);
+    printf("screen %s: %4.1f fps, encode %5.1f ms, usb %5.1f ms per frame, %6.1f KB/frame, %5.1f MB/s, %3d%% at q%d\n",
+           s->name, s->st_frames * 1000 / span, s->st_enc / s->st_frames, usb / s->st_frames,
+           s->st_bytes / 1024.0 / s->st_frames, s->st_bytes / 1048576.0 / (span / 1000),
+           s->st_lo * 100 / s->st_frames, motion_quality);
+    s->st_frames = 0, s->st_lo = 0, s->st_enc = 0, s->st_bytes = 0;
+    clock_gettime(CLOCK_MONOTONIC, &s->st_start);
+}
+
+/* Sender thread: pushes each handed-over frame with a blocking bulk write. The screen accepts data
+ * only as fast as it decodes it, so this runs while the screen thread encodes the next frame. */
+static void *sender(void *arg)
+{
+    struct screen *s = arg;
+    pthread_mutex_lock(&s->mu);
+    for (;;) {
+        while (!s->tx_len && !s->tx_quit)
+            pthread_cond_wait(&s->cv, &s->mu);
+        if (s->tx_quit)
+            break;
+        uint8_t *buf = s->outb[s->tx_idx];
+        size_t len = s->tx_len;
+        pthread_mutex_unlock(&s->mu);
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int done = 0, rc = libusb_bulk_transfer(s->usb, EP_OUT, buf, (int)len + 1, &done, 20000);
+        if (rc)
+            fprintf(stderr, "screen %s: bulk write: %s after %d/%zu bytes\n", s->name, libusb_error_name(rc),
+                    done, len + 1);
+        pthread_mutex_lock(&s->mu);
+        s->st_usb += ms_since(&t0);
+        s->tx_rc = rc, s->tx_len = 0, s->tx_busy = 0;
+        pthread_cond_broadcast(&s->cv);
+    }
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+/* Wait until no frame is in flight; returns (and clears) the last transfer's error. */
+static int wait_idle(struct screen *s)
+{
+    pthread_mutex_lock(&s->mu);
+    while (s->tx_busy)
+        pthread_cond_wait(&s->cv, &s->mu);
+    int rc = s->tx_rc;
+    s->tx_rc = 0;
+    pthread_mutex_unlock(&s->mu);
+    return rc;
+}
+
+/* After a failed transfer: a half-received frame leaves the screen's decoder stuck, and only a
+ * full power cycle recovers it. Returns 1 if the screen had to be recovered (or is gone). */
+static int recover_if_failed(struct screen *s)
+{
+    int rc = wait_idle(s);
+    if (!rc)
+        return 0;
+    if (rc == LIBUSB_ERROR_NO_DEVICE) {
+        fprintf(stderr, "screen %s: USB device gone\n", s->name);
+        s->dead = 1;
+        return 1;
+    }
+    fprintf(stderr, "screen %s: power-cycling\n", s->name);
+    libusb_clear_halt(s->usb, EP_OUT);
+    power_off(s);
+    usleep(200000);
+    power_on(s);
+    return 1;
+}
+
+/* Encode what's in s->fb against the screen's back buffer and hand it to the sender. The screen
+ * shows a frame only once the next one arrives, so after anything is sent, `settling` keeps us
+ * sending on the following ticks (even with no new damage) until both screen buffers match. */
+static void push_frame(struct screen *s)
+{
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!s->st_frames)
+        s->st_start = t0;
+    uint8_t *out = s->outb[s->out_idx];
+    cursor_pass(s, 1);
+    size_t len = racer_encode_frame(s->enc, s->fb, s->w * 4, 0, out, OUT_CAP - 1);
+    cursor_pass(s, 0);
+    s->cur_dirty = 0;
+    s->settling = len > 0;
+    if (!len)
+        return;
+    double enc_ms = ms_since(&t0);
+    out[len] = 0; /* the driver always sends length + 1 bytes */
+    if (recover_if_failed(s)) { /* previous frame failed: encoder was reset, drop this one */
+        s->settling = 1;
+        return;
+    }
+    int q = racer_enc_quality(s->enc);
+    if (q != s->dev_q) { /* frame was encoded at the other quality: switch the screen's table first */
+        uint8_t dqt[138];
+        usleep(2000); /* ponytail: let the screen finish decoding the last frame; tested OK switching every frame */
+        racer_dqt_payload(dqt, q);
+        if (ctrl(s, 0x41, 0x83, 1, dqt, sizeof dqt) != sizeof dqt)
+            fprintf(stderr, "screen %s: SetQuantTable q%d failed\n", s->name, q);
+        s->dev_q = q;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->tx_idx = s->out_idx, s->tx_len = len, s->tx_busy = 1;
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+    s->out_idx ^= 1;
+    stats(s, enc_ms, len, q);
+}
+
+static void send_frame(struct screen *s)
+{
+    int n = 16;
+    evdi_grab_pixels(s->ev, s->rects, &n);
+    push_frame(s);
+}
+
+static void on_mode(struct evdi_mode m, void *user)
+{
+    struct screen *s = user;
+    printf("screen %s: mode %dx%d@%d\n", s->name, m.width, m.height, m.refresh_rate);
+    if (s->fb)
+        evdi_unregister_buffer(s->ev, 1);
+    free(s->fb);
+    s->fb = NULL;
+    if (s->enc)
+        racer_enc_free(s->enc);
+    s->enc = NULL;
+    if (m.width <= 0 || m.height <= 0 || m.width % 32 || m.height % 8) {
+        power_off(s);
+        return;
+    }
+    s->w = m.width, s->h = m.height;
+    s->fb = calloc((size_t)s->w * s->h, 4);
+    s->enc = racer_enc_new(s->w, s->h, quality, motion_quality);
+    struct evdi_buffer b = {1, s->fb, s->w, s->h, s->w * 4, s->rects, 16};
+    evdi_register_buffer(s->ev, b);
+    s->waiting = 0;
+    power_on(s);
+}
+
+static void on_dpms(int mode, void *user)
+{
+    struct screen *s = user;
+    if (mode == 0 && s->fb && !s->powered)
+        power_on(s);
+    else if (mode != 0)
+        power_off(s);
+}
+
+static void on_update_ready(int buf, void *user)
+{
+    struct screen *s = user;
+    (void)buf;
+    s->waiting = 0;
+    if (s->powered && s->fb)
+        send_frame(s);
+}
+
+static void on_cursor_set(struct evdi_cursor_set c, void *user)
+{
+    struct screen *s = user;
+    s->cur_on = c.enabled && c.buffer && c.width && c.height;
+    if (s->cur_on) {
+        if (!s->cur)
+            printf("screen %s: cursor events on (%ux%u)\n", s->name, c.width, c.height);
+        free(s->cur);
+        free(s->under);
+        s->cur_w = (int)c.width, s->cur_h = (int)c.height;
+        s->cur = malloc((size_t)c.width * c.height * 4);
+        s->under = malloc((size_t)c.width * c.height * 4);
+        for (uint32_t y = 0; y < c.height; y++) /* buffer is freed by libevdi after this call */
+            memcpy(s->cur + y * c.width, (uint8_t *)c.buffer + (size_t)y * c.stride, c.width * 4);
+    }
+    s->cur_dirty = 1;
+}
+
+static void on_cursor_move(struct evdi_cursor_move m, void *user)
+{
+    struct screen *s = user;
+    s->cur_x = m.x, s->cur_y = m.y; /* top-left of the cursor image, as on a DRM cursor plane */
+    s->cur_dirty = 1;
+}
+
+static struct evdi_event_context evctx = {.dpms_handler = on_dpms, .mode_changed_handler = on_mode,
+                                          .update_ready_handler = on_update_ready,
+                                          .cursor_set_handler = on_cursor_set,
+                                          .cursor_move_handler = on_cursor_move};
+
+static void on_signal(int sig) { (void)sig; stop = 1; }
+
+/* Each screen runs in its own thread, so a big update on one never delays the other. */
+static void *screen_loop(void *arg)
+{
+    struct screen *s = arg;
+    struct evdi_event_context ctx = evctx;
+    ctx.user_data = s;
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    while (!stop && !s->dead) {
+        if (s->powered && s->fb && !s->waiting) {
+            if (evdi_request_update(s->ev, 1))
+                send_frame(s);
+            else
+                s->waiting = 1; /* update_ready event will follow */
+        } else if (s->powered && s->fb && (s->settling || s->cur_dirty)) {
+            push_frame(s); /* no new damage: cursor moved, or flush the last picture */
+        }
+        next.tv_nsec += FRAME_NS;
+        if (next.tv_nsec >= 1000000000L)
+            next.tv_sec++, next.tv_nsec -= 1000000000L;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long ms = (next.tv_sec - now.tv_sec) * 1000 + (next.tv_nsec - now.tv_nsec) / 1000000;
+        if (ms < 0) {
+            ms = 0;
+            next = now;
+        }
+        struct pollfd pfd = {evdi_get_event_ready(s->ev), POLLIN, 0};
+        if (poll(&pfd, 1, (int)ms) > 0 && (pfd.revents & POLLIN))
+            evdi_handle_events(s->ev, &ctx);
+    }
+    return NULL;
+}
+
+/* ---- screen lifecycle (main thread) ---- */
+
+/* evdi devices this process has open. libevdi's evdi_check_device() still reports a device we
+ * already use as AVAILABLE (its in-use check fails with EINVAL), so we track them ourselves. */
+static unsigned char evdi_used[MAX_EVDI];
+
+/* Stable identity: both screens report identical EDIDs (same serial), so the desktop tells them
+ * apart only by connector name (DVI-I-1, DVI-I-2...), which comes from the evdi device. We remember
+ * which USB port got which evdi device ("evdi.N", stable across boots unlike cardN) and give each
+ * port the same one again, so replugging or rebooting never swaps the saved display layout. */
+static struct {
+    char port[32], dev[32];
+} asg[MAX_EVDI];
+static int nasg;
+static const char *state_path = STATE_PATH;
+
+static void load_assignments(void)
+{
+    FILE *f = fopen(state_path, "r");
+    if (!f)
+        return;
+    char line[128];
+    while (nasg < MAX_EVDI && fgets(line, sizeof line, f))
+        if (line[0] != '#' && sscanf(line, "%31s %31s", asg[nasg].port, asg[nasg].dev) == 2)
+            nasg++;
+    fclose(f);
+}
+
+static void save_assignments(void)
+{
+    char tmp[300];
+    snprintf(tmp, sizeof tmp, "%s.tmp", state_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return (void)fprintf(stderr, "cannot write %s: %s\n", tmp, strerror(errno));
+    fprintf(f, "# USB port -> evdi device, kept so each screen keeps its connector name\n");
+    for (int i = 0; i < nasg; i++)
+        fprintf(f, "%s %s\n", asg[i].port, asg[i].dev);
+    fclose(f);
+    rename(tmp, state_path);
+}
+
+/* "evdi.N" for an AVAILABLE evdi card index, or "" */
+static void evdi_dev_name(int idx, char out[32])
+{
+    char link[64], target[256];
+    out[0] = 0;
+    snprintf(link, sizeof link, "/sys/class/drm/card%d/device", idx);
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    if (n <= 0)
+        return;
+    target[n] = 0;
+    const char *base = strrchr(target, '/');
+    snprintf(out, 32, "%.31s", base ? base + 1 : target);
+}
+
+/* Card index of a free evdi device: named `want` (if given), not claimed by another port (if
+ * `unclaimed`), else any free one. -1 if none. */
+static int find_free_evdi(const char *want, const char *port, int unclaimed)
+{
+    for (int i = 0; i < MAX_EVDI; i++) {
+        if (evdi_used[i] || evdi_check_device(i) != AVAILABLE)
+            continue;
+        char name[32];
+        evdi_dev_name(i, name);
+        if (want && strcmp(name, want))
+            continue;
+        int claimed = 0;
+        for (int k = 0; k < nasg && unclaimed; k++)
+            claimed |= !strcmp(asg[k].dev, name) && strcmp(asg[k].port, port);
+        if (!claimed)
+            return i;
+    }
+    return -1;
+}
+
+static int evdi_exists(const char *name)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/sys/devices/platform/%s", name);
+    return !access(path, F_OK);
+}
+
+/* Open an evdi device for this screen's port, creating devices as needed (root only). */
+static void open_free_evdi(struct screen *s)
+{
+    int k = 0;
+    while (k < nasg && strcmp(asg[k].port, s->name))
+        k++;
+    int idx = -1;
+    if (k < nasg) { /* remembered: after a reboot, create devices until it exists again */
+        for (int tries = 0; !evdi_exists(asg[k].dev) && tries < 8 && evdi_add_device() > 0; tries++)
+            ;
+        idx = find_free_evdi(asg[k].dev, s->name, 0);
+    }
+    if (idx < 0 && (idx = find_free_evdi(NULL, s->name, 1)) < 0 && evdi_add_device() > 0)
+        idx = find_free_evdi(NULL, s->name, 1);
+    if (idx < 0)
+        idx = find_free_evdi(NULL, s->name, 0); /* last resort: take another port's device */
+    if (idx < 0 || !(s->ev = evdi_open(idx)))
+        return;
+    evdi_used[idx] = 1;
+    s->evdi_idx = idx;
+
+    char name[32];
+    evdi_dev_name(idx, name);
+    if (k < nasg && !strcmp(asg[k].dev, name))
+        return; /* as remembered */
+    for (int j = 0; j < nasg; j++) /* that device now belongs to this port only */
+        if (!strcmp(asg[j].dev, name))
+            asg[j] = asg[--nasg], j--;
+    for (k = 0; k < nasg && strcmp(asg[k].port, s->name); k++)
+        ;
+    if (k == nasg && nasg < MAX_EVDI)
+        nasg++;
+    if (k < MAX_EVDI) {
+        snprintf(asg[k].port, sizeof asg[k].port, "%s", s->name);
+        snprintf(asg[k].dev, sizeof asg[k].dev, "%s", name);
+        save_assignments();
+    }
+}
+
+static void screen_stop(struct screen *s, int unplugged)
+{
+    s->dead = 1;
+    if (s->th)
+        pthread_join(s->th, NULL);
+    if (!unplugged)
+        power_off(s);
+    if (s->outb[0]) {
+        pthread_mutex_lock(&s->mu);
+        s->tx_quit = 1;
+        pthread_cond_broadcast(&s->cv);
+        pthread_mutex_unlock(&s->mu);
+        pthread_join(s->tx_th, NULL);
+        pthread_mutex_destroy(&s->mu);
+        pthread_cond_destroy(&s->cv);
+    }
+    if (s->ev) {
+        evdi_disconnect(s->ev);
+        evdi_close(s->ev); /* free again for the next screen that is plugged in */
+        evdi_used[s->evdi_idx] = 0;
+    }
+    if (s->usb) {
+        libusb_release_interface(s->usb, IFACE);
+        libusb_close(s->usb);
+    }
+    libusb_unref_device(s->dev);
+    printf("screen %s: %s\n", s->name, unplugged ? "unplugged" : "stopped");
+    if (s->enc)
+        racer_enc_free(s->enc);
+    free(s->fb), free(s->outb[0]), free(s->outb[1]), free(s->cur), free(s->under);
+    free(s);
+}
+
+static void screen_start(libusb_device *dev)
+{
+    int slot = 0;
+    while (slot < MAX_SCREENS && screens[slot])
+        slot++;
+    if (slot == MAX_SCREENS) {
+        fprintf(stderr, "too many screens, ignoring one\n");
+        return;
+    }
+    struct screen *s = calloc(1, sizeof *s);
+    s->dev = libusb_ref_device(dev);
+    uint8_t ports[8];
+    int np = libusb_get_port_numbers(dev, ports, sizeof ports), n;
+    n = snprintf(s->name, sizeof s->name, "%u-", libusb_get_bus_number(dev));
+    for (int i = 0; i < np && n < (int)sizeof s->name - 4; i++)
+        n += snprintf(s->name + n, sizeof s->name - n, i ? ".%u" : "%u", ports[i]);
+
+    int rc = libusb_open(dev, &s->usb);
+    if (!rc)
+        rc = libusb_claim_interface(s->usb, IFACE);
+    if (rc) {
+        fprintf(stderr, "screen %s: cannot open: %s\n", s->name, libusb_error_name(rc));
+        if (s->usb)
+            libusb_close(s->usb), s->usb = NULL;
+        libusb_unref_device(s->dev);
+        free(s);
+        return;
+    }
+    /* a freshly plugged screen can take a moment before it answers */
+    uint16_t size = 0;
+    for (int i = 0; i < 20 && ctrl(s, 0xC1, 0x41, 0, (unsigned char *)&size, 2) != 2; i++)
+        usleep(100000);
+    s->edid_len = size > 128 ? 256 : 128;
+    if (ctrl(s, 0xC1, 0x41, 1, s->edid, 128) != 128 ||
+        (s->edid_len > 128 && ctrl(s, 0xC1, 0x41, 2, s->edid + 128, 128) != 128)) {
+        fprintf(stderr, "screen %s: cannot read EDID\n", s->name);
+        libusb_release_interface(s->usb, IFACE);
+        libusb_close(s->usb);
+        libusb_unref_device(s->dev);
+        free(s);
+        return;
+    }
+    s->outb[0] = malloc(OUT_CAP);
+    s->outb[1] = malloc(OUT_CAP);
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->cv, NULL);
+    pthread_create(&s->tx_th, NULL, sender, s);
+    screens[slot] = s;
+    open_free_evdi(s);
+    if (!s->ev) {
+        fprintf(stderr, "screen %s: no evdi device available (is the evdi module loaded?)\n", s->name);
+        screens[slot] = NULL;
+        screen_stop(s, 0);
+        return;
+    }
+    evdi_connect2(s->ev, s->edid, (unsigned)s->edid_len, 1920 * 1080, 1920u * 1080u * 60u);
+    evdi_enable_cursor_events(s->ev, true); /* we draw the cursor; see cursor_pass() */
+    pthread_create(&s->th, NULL, screen_loop, s);
+    char evname[32];
+    evdi_dev_name(s->evdi_idx, evname);
+    printf("screen %s: connected as %s (/dev/dri/card%d), waiting for the desktop to enable it\n", s->name, evname,
+           s->evdi_idx);
+}
+
+/* Hotplug callbacks may not do I/O, so they only queue events for the main thread. */
+#define QMAX 32
+static struct {
+    libusb_device *dev;
+    int arrived;
+} hpq[QMAX];
+static int hpq_n;
+
+static int LIBUSB_CALL on_hotplug(libusb_context *c, libusb_device *dev, libusb_hotplug_event ev, void *u)
+{
+    (void)c, (void)u;
+    if (hpq_n < QMAX) {
+        hpq[hpq_n].dev = libusb_ref_device(dev);
+        hpq[hpq_n++].arrived = ev == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED;
+    }
+    return 0;
+}
+
+static void handle_hotplug_queue(void)
+{
+    for (int i = 0; i < hpq_n; i++) {
+        libusb_device *dev = hpq[i].dev;
+        int slot = 0;
+        while (slot < MAX_SCREENS && !(screens[slot] && screens[slot]->dev == dev))
+            slot++;
+        if (hpq[i].arrived && slot == MAX_SCREENS)
+            screen_start(dev);
+        else if (!hpq[i].arrived && slot < MAX_SCREENS) {
+            struct screen *s = screens[slot];
+            screens[slot] = NULL;
+            screen_stop(s, 1);
+        }
+        libusb_unref_device(dev);
+    }
+    hpq_n = 0;
+}
+
+/* /etc/racerd.conf: "key = value" lines, '#' comments. */
+static void load_config(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+    char line[256], key[64];
+    int val;
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (isspace((unsigned char)*p))
+            p++;
+        if (*p == '#' || !*p)
+            continue;
+        if (sscanf(p, "%63[a-z_] = %d", key, &val) != 2) {
+            fprintf(stderr, "%s: ignoring line: %s", path, p);
+            continue;
+        }
+        if (!strcmp(key, "quality"))
+            quality = val;
+        else if (!strcmp(key, "motion_quality"))
+            motion_quality = val;
+        else if (!strcmp(key, "stats"))
+            verbose = val;
+        else
+            fprintf(stderr, "%s: unknown setting '%s'\n", path, key);
+    }
+    fclose(f);
+}
+
+int main(int argc, char **argv)
+{
+    const char *conf = CONF_PATH;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-v"))
+            verbose = 1;
+        else if (!strcmp(argv[i], "-c") && i + 1 < argc)
+            conf = argv[++i];
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc)
+            state_path = argv[++i];
+        else if (!strcmp(argv[i], "--version"))
+            return puts("racerd " RACERD_VERSION), 0;
+        else {
+            fprintf(stderr, "usage: racerd [-v] [-c config] [-s statefile] [--version]\n"
+                            "  -v         print per-screen frame statistics every second\n"
+                            "  -c config  settings file (default " CONF_PATH ")\n"
+                            "  -s file    USB port -> evdi device assignments (default " STATE_PATH ")\n");
+            return 2;
+        }
+    }
+    setvbuf(stdout, NULL, _IOLBF, 0); /* one line at a time into the journal */
+    load_config(conf);
+    load_assignments();
+    if (quality < 10 || quality > 100)
+        quality = 95;
+    if (motion_quality < 10 || motion_quality > quality)
+        motion_quality = quality < 60 ? quality : 60;
+    printf("racerd " RACERD_VERSION ": JPEG quality %d, %d during big changes\n", quality, motion_quality);
+
+    libusb_context *ctx;
+    if (libusb_init(&ctx))
+        return 1;
+    if (!libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG)) {
+        fprintf(stderr, "libusb has no hotplug support\n");
+        return 1;
+    }
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    libusb_hotplug_callback_handle hp;
+    if (libusb_hotplug_register_callback(ctx, LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT,
+                                         LIBUSB_HOTPLUG_ENUMERATE, VID, PID, LIBUSB_HOTPLUG_MATCH_ANY,
+                                         on_hotplug, NULL, &hp)) {
+        fprintf(stderr, "cannot register for USB hotplug events\n");
+        return 1;
+    }
+    printf("racerd: waiting for screens\n");
+    while (!stop) {
+        struct timeval tv = {0, 250000};
+        libusb_handle_events_timeout_completed(ctx, &tv, NULL);
+        handle_hotplug_queue();
+    }
+    libusb_hotplug_deregister_callback(ctx, hp);
+    for (int i = 0; i < MAX_SCREENS; i++)
+        if (screens[i]) {
+            struct screen *s = screens[i];
+            screens[i] = NULL;
+            screen_stop(s, 0); /* power_off is a no-op or harmless failure if it is gone */
+        }
+    libusb_exit(ctx);
+    printf("racerd: stopped\n");
+    return 0;
+}

@@ -1,0 +1,4 @@
+# RACERTECH "USB DISP" screens (34c7:2114).
+# racerd runs as root and does not need this; it lets the logged-in user (and the plugdev group)
+# use the diagnostic tools in tools/ without sudo.
+SUBSYSTEM=="usb", ATTR{idVendor}=="34c7", ATTR{idProduct}=="2114", MODE="0660", GROUP="plugdev", TAG+="uaccess"

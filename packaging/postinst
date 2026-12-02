@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    udevadm control --reload || true
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=34c7 || true
+    modprobe evdi 2>/dev/null || echo "racer-usb-display: could not load evdi now; it will load at next boot" >&2
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl enable racerd.service >/dev/null
+        systemctl restart racerd.service || true
+    fi
+fi
+exit 0

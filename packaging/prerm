@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+# Stop on remove; on upgrade postinst restarts it with the new binary.
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+    systemctl disable --now racerd.service >/dev/null 2>&1 || true
+fi
+exit 0
