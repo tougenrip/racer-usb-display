@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: racer-usb-display local build <root@localhost>
 Installed-Size: @SIZE@
-Depends: evdi-dkms (>= 1.14), libevdi1 (>= 1.14), libusb-1.0-0 (>= 2:1.0.24), libjpeg-turbo8 | libjpeg62-turbo, libc6
+Depends: evdi-dkms (>= 1.14), libevdi1 (>= 1.14), libusb-1.0-0 (>= 2:1.0.24), libjpeg-turbo8 | libjpeg62-turbo, libc6, libglib2.0-bin
 Section: misc
 Priority: optional
 Description: driver for RACERTECH "USB DISP" portable/dual screens (34c7:2114)

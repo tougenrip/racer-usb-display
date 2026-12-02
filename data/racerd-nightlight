@@ -1,0 +1,26 @@
+#!/bin/sh
+# Reports GNOME Night Light's current colour temperature to racerd.
+# Night Light normally works through the display's gamma table, but evdi connectors have none,
+# so racerd (a root service that can't see this session's D-Bus) applies the tint itself.
+# Writes the temperature in kelvin to $XDG_RUNTIME_DIR/racerd-nightlight (6500 = off).
+set -u
+out="${XDG_RUNTIME_DIR:?}/racerd-nightlight"
+dest=org.gnome.SettingsDaemon.Color
+path=/org/gnome/SettingsDaemon/Color
+
+report() {
+    s=$(/usr/bin/gdbus call --session --dest $dest --object-path $path \
+        --method org.freedesktop.DBus.Properties.GetAll $dest 2>/dev/null) || s=""
+    t=6500
+    case "$s" in
+    *"'NightLightActive': <true>"*)
+        t=$(printf '%s' "$s" | sed -n "s/.*'Temperature': <uint32 \([0-9]*\)>.*/\1/p")
+        [ -n "$t" ] || t=6500 ;;
+    esac
+    [ "$t" = "$(cat "$out" 2>/dev/null)" ] && return
+    printf '%s\n' "$t" > "$out.tmp" && mv "$out.tmp" "$out"
+}
+
+report
+# Any signal from the colour plugin (Temperature, NightLightActive...) means: read it again.
+/usr/bin/gdbus monitor --session --dest $dest --object-path $path | while read -r _; do report; done

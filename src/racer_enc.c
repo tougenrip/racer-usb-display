@@ -44,6 +44,8 @@ struct racer_enc {
     uint8_t *chg;        /* per tile: pixels differ from buf[back] this frame */
     uint8_t *qmap[2];    /* per tile: quality the tile in screen buffer i was last sent at (0 = unknown) */
     int q_hi, q_lo, q_set, q_last; /* q_set: quality the compressors use; q_last: last frame's */
+    int lut_on;           /* colour table (Night Light) applied to tiles before encoding */
+    uint8_t lut[3][256];  /* [0] red, [1] green, [2] blue */
     struct band band[BANDS];
 };
 
@@ -108,6 +110,14 @@ void racer_enc_reset(struct racer_enc *e)
 }
 
 int racer_enc_quality(const struct racer_enc *e) { return e->q_last; }
+
+void racer_enc_set_lut(struct racer_enc *e, const uint8_t lut[3][256])
+{
+    e->lut_on = lut != NULL;
+    if (lut)
+        memcpy(e->lut, lut, sizeof e->lut);
+    e->full_left = 2; /* every tile looks different now: resend both screen buffers */
+}
 
 /* The 138-byte SetQuantTable payload. The driver writes natural (row-major) order, not zigzag. */
 void racer_dqt_payload(uint8_t out[138], int quality)
@@ -217,12 +227,23 @@ static void *encode_band(void *arg)
             }
             qmap[t] = (uint8_t)e->q_set;
             const uint8_t *src = b->src + (size_t)ty * TH * b->stride + (size_t)tx * TW * 4;
+            int sstride = b->stride;
+            uint8_t tinted[TW * TH * 4];
+            if (e->lut_on) { /* BGRX: byte 0 blue, 1 green, 2 red */
+                for (int y = 0; y < TH; y++)
+                    for (int x = 0; x < TW; x++) {
+                        const uint8_t *p = src + (size_t)y * b->stride + x * 4;
+                        uint8_t *q = tinted + (y * TW + x) * 4;
+                        q[0] = e->lut[2][p[0]], q[1] = e->lut[1][p[1]], q[2] = e->lut[0][p[2]], q[3] = 0;
+                    }
+                src = tinted, sstride = TW * 4;
+            }
 
             const uint8_t *scan;
-            int len = encode_tile(b, src, b->stride, &scan);
+            int len = encode_tile(b, src, sstride, &scan);
             if (len > MAX_TILE) { /* ponytail: very noisy tiles get blurred until they fit; fine for desktop content */
                 uint8_t tmp[TW * TH * 4];
-                for (int y = 0; y < TH; y++) memcpy(tmp + y * TW * 4, src + (size_t)y * b->stride, TW * 4);
+                for (int y = 0; y < TH; y++) memcpy(tmp + y * TW * 4, src + (size_t)y * sstride, TW * 4);
                 for (int bs = 2; len > MAX_TILE && bs <= 32; bs *= 2) {
                     soften(tmp, bs);
                     len = encode_tile(b, tmp, TW * 4, &scan);
@@ -326,6 +347,27 @@ int main(int argc, char **argv)
     FILE *f = fopen(argc > 1 ? argv[1] : "bars_c.bin", "wb");
     fwrite(out, 1, n, f);
     fclose(f);
+    if (argc > 2) { /* same bars through a colour table (red halved, blue removed) for the Python check */
+        uint8_t lut[3][256];
+        for (int v = 0; v < 256; v++)
+            lut[0][v] = (uint8_t)(v / 2), lut[1][v] = (uint8_t)v, lut[2][v] = 0;
+        struct racer_enc *t = racer_enc_new(w, h, 95, 95);
+        racer_enc_set_lut(t, lut);
+        size_t tn = racer_encode_frame(t, img, w * 4, 0, out, 8 << 20);
+        f = fopen(argv[2], "wb");
+        fwrite(out, 1, tn, f);
+        fclose(f);
+        /* the table forces both screen buffers to be resent, then nothing until something changes */
+        size_t a = racer_encode_frame(t, img, w * 4, 0, out, 8 << 20), b = racer_encode_frame(t, img, w * 4, 0, out, 8 << 20);
+        racer_enc_set_lut(t, NULL);
+        size_t c = racer_encode_frame(t, img, w * 4, 0, out, 8 << 20);
+        if (!tn || !a || b || !c) {
+            printf("FAIL colour table resend: %zu %zu %zu %zu bytes\n", tn, a, b, c);
+            return 1;
+        }
+        printf("ok  colour table: frame resent to both buffers when it changes, then skipped\n");
+        racer_enc_free(t);
+    }
     /* timing: noisy full frame */
     for (size_t i = 0; i < (size_t)w * h * 4; i++) img[i] = (uint8_t)((i * 2654435761u) >> 13);
     struct timespec a, b;

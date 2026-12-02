@@ -4,6 +4,9 @@
  * JPEG-encoded and sent over USB. Screens can be plugged and unplugged at any time.
  * SIGTERM/SIGINT power the screens off. Protocol: docs/PROTOCOL.md */
 #include <ctype.h>
+#include <dirent.h>
+#include <math.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -57,13 +60,21 @@ struct screen {
     pthread_cond_t cv;
     int out_idx, tx_idx, tx_busy, tx_rc, tx_quit;
     int dev_q; /* quality table the screen currently has */
+    int nl_seen; /* Night Light generation this screen's encoder has (see nightlight_poll) */
     size_t tx_len;
     struct evdi_rect rects[16];
 };
 
 static struct screen *screens[MAX_SCREENS]; /* slots; owned by the main thread */
-static int quality = 95, motion_quality = 60, verbose;
+static int quality = 95, motion_quality = 60, verbose, night_light = 1;
 static volatile sig_atomic_t stop;
+
+/* Night Light: evdi connectors have no gamma table, so GNOME can't tint these screens itself.
+ * The racerd-nightlight user service writes the current colour temperature to
+ * /run/user/<uid>/racerd-nightlight; we turn it into a colour table the encoder applies. */
+static pthread_mutex_t nl_mu = PTHREAD_MUTEX_INITIALIZER;
+static int nl_gen, nl_kelvin = 6500; /* nl_gen bumps whenever the table changes */
+static uint8_t nl_lut[3][256];
 
 static int ctrl(struct screen *s, uint8_t type, uint8_t req, uint16_t val, unsigned char *buf, uint16_t len)
 {
@@ -226,8 +237,28 @@ static int recover_if_failed(struct screen *s)
 /* Encode what's in s->fb against the screen's back buffer and hand it to the sender. The screen
  * shows a frame only once the next one arrives, so after anything is sent, `settling` keeps us
  * sending on the following ticks (even with no new damage) until both screen buffers match. */
+/* Give this screen's encoder the current Night Light table if it changed. */
+static void sync_nightlight(struct screen *s)
+{
+    pthread_mutex_lock(&nl_mu);
+    if (s->nl_seen != nl_gen) {
+        racer_enc_set_lut(s->enc, nl_kelvin < 6500 ? (const uint8_t(*)[256])nl_lut : NULL);
+        s->nl_seen = nl_gen;
+    }
+    pthread_mutex_unlock(&nl_mu);
+}
+
+static int nightlight_changed(struct screen *s)
+{
+    pthread_mutex_lock(&nl_mu);
+    int changed = s->nl_seen != nl_gen;
+    pthread_mutex_unlock(&nl_mu);
+    return changed;
+}
+
 static void push_frame(struct screen *s)
 {
+    sync_nightlight(s);
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (!s->st_frames)
@@ -288,6 +319,7 @@ static void on_mode(struct evdi_mode m, void *user)
     s->w = m.width, s->h = m.height;
     s->fb = calloc((size_t)s->w * s->h, 4);
     s->enc = racer_enc_new(s->w, s->h, quality, motion_quality);
+    s->nl_seen = -1; /* new encoder: give it the Night Light table on the next frame */
     struct evdi_buffer b = {1, s->fb, s->w, s->h, s->w * 4, s->rects, 16};
     evdi_register_buffer(s->ev, b);
     s->waiting = 0;
@@ -358,7 +390,7 @@ static void *screen_loop(void *arg)
                 send_frame(s);
             else
                 s->waiting = 1; /* update_ready event will follow */
-        } else if (s->powered && s->fb && (s->settling || s->cur_dirty)) {
+        } else if (s->powered && s->fb && (s->settling || s->cur_dirty || nightlight_changed(s))) {
             push_frame(s); /* no new damage: cursor moved, or flush the last picture */
         }
         next.tv_nsec += FRAME_NS;
@@ -656,12 +688,75 @@ static void load_config(const char *path)
             quality = val;
         else if (!strcmp(key, "motion_quality"))
             motion_quality = val;
+        else if (!strcmp(key, "night_light"))
+            night_light = val;
         else if (!strcmp(key, "stats"))
             verbose = val;
         else
             fprintf(stderr, "%s: unknown setting '%s'\n", path, key);
     }
     fclose(f);
+}
+
+/* Relative red/green/blue of a blackbody at `kelvin`, scaled so 6500 K = (1, 1, 1), like GNOME's
+ * Night Light ramp. Tanner Helland's fit of the blackbody colours (good from 1000 K to 40000 K). */
+static void blackbody(int kelvin, double rgb[3])
+{
+    double ref[3], t;
+    for (int pass = 0; pass < 2; pass++) {
+        double *c = pass ? rgb : ref;
+        t = (pass ? kelvin : 6500) / 100.0;
+        c[0] = t <= 66 ? 255 : 329.698727446 * pow(t - 60, -0.1332047592);
+        c[1] = t <= 66 ? 99.4708025861 * log(t) - 161.1195681661 : 288.1221695283 * pow(t - 60, -0.0755148492);
+        c[2] = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * log(t - 10) - 305.0447927307;
+    }
+    for (int i = 0; i < 3; i++)
+        rgb[i] = fmin(1.0, fmax(0.0, rgb[i] / ref[i]));
+}
+
+/* Newest racerd-nightlight file of any logged-in user (the active session writes last). */
+static int read_nightlight(void)
+{
+    DIR *d = opendir("/run/user");
+    if (!d)
+        return 6500;
+    struct dirent *de;
+    time_t newest = 0;
+    int kelvin = 6500;
+    while ((de = readdir(d))) {
+        char path[300];
+        struct stat st;
+        snprintf(path, sizeof path, "/run/user/%s/racerd-nightlight", de->d_name);
+        if (de->d_name[0] == '.' || stat(path, &st) || st.st_mtime < newest)
+            continue;
+        FILE *f = fopen(path, "r");
+        int k;
+        if (f && fscanf(f, "%d", &k) == 1)
+            newest = st.st_mtime, kelvin = k;
+        if (f)
+            fclose(f);
+    }
+    closedir(d);
+    return kelvin;
+}
+
+static void nightlight_poll(void)
+{
+    int k = night_light ? read_nightlight() : 6500;
+    k = k < 1000 ? 1000 : k > 6500 ? 6500 : (k + 25) / 50 * 50; /* 50 K steps: no full resend per tiny fade step */
+    if (k == nl_kelvin)
+        return;
+    double f[3];
+    blackbody(k, f);
+    pthread_mutex_lock(&nl_mu);
+    for (int c = 0; c < 3; c++)
+        for (int v = 0; v < 256; v++)
+            nl_lut[c][v] = (uint8_t)lround(v * f[c]);
+    nl_kelvin = k;
+    nl_gen++;
+    pthread_mutex_unlock(&nl_mu);
+    printf("racerd: night light %s (%d K: red %.2f, green %.2f, blue %.2f)\n", k < 6500 ? "on" : "off", k, f[0],
+           f[1], f[2]);
 }
 
 int main(int argc, char **argv)
@@ -714,6 +809,9 @@ int main(int argc, char **argv)
         struct timeval tv = {0, 250000};
         libusb_handle_events_timeout_completed(ctx, &tv, NULL);
         handle_hotplug_queue();
+        static int tick;
+        if (tick++ % 4 == 0) /* about once a second */
+            nightlight_poll();
     }
     libusb_hotplug_deregister_callback(ctx, hp);
     for (int i = 0; i < MAX_SCREENS; i++)

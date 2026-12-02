@@ -20,6 +20,9 @@ it in **Settings → Displays**, the same as any other screen.
   go out at lower JPEG quality for about 60 fps. Once motion stops, those areas are re-sent at full
   quality.
 - Screens can be plugged and unplugged at any time.
+- Night Light: evdi monitors have no gamma table, so GNOME can't tint them itself. A small user
+  service (`racerd-nightlight`) reports GNOME's current colour temperature, and `racerd` applies
+  the same warm tint to the picture before encoding.
 
 ## Install
 
@@ -30,7 +33,7 @@ MOK key).
 sudo apt install evdi-dkms libevdi-dev libusb-1.0-0-dev libjpeg-turbo8-dev
 make test
 make deb
-sudo apt install ./build/racer-usb-display_1.0.3_amd64.deb
+sudo apt install ./build/racer-usb-display_1.1.0_amd64.deb
 ```
 
 The package enables and starts `racerd`, loads `evdi` (and at every boot), and installs a udev
@@ -47,6 +50,7 @@ Without packaging: `make && sudo make install` (and `sudo make uninstall`).
 |---|---|---|
 | `quality` | 95 | JPEG quality for normal updates (the official drivers use 95) |
 | `motion_quality` | 60 | JPEG quality while much of the screen changes. Lower is smoother, higher is sharper |
+| `night_light` | 1 | follow GNOME's Night Light (`0` = never tint these screens) |
 | `stats` | 0 | `1` logs frame rate, encode/USB times and data rate per screen every second |
 
 Apply changes with `sudo systemctl restart racerd`.
@@ -69,6 +73,10 @@ python3 tools/probe.py           # read status and EDID from each screen (read-o
   for good, swap the two device names in that file and `sudo systemctl restart racerd`.
 - **`no evdi device available`:** the evdi module is not loaded: `sudo modprobe evdi`. On Secure
   Boot systems the DKMS module must be signed with an enrolled MOK key.
+- **Night Light not applied:** `systemctl --user status racerd-nightlight` (it starts with
+  each graphical login; right after installing, log out and back in once, or run
+  `systemctl --user start racerd-nightlight`). `cat $XDG_RUNTIME_DIR/racerd-nightlight` shows
+  the temperature racerd is told (6500 = off).
 - Running `racerd` by hand for debugging: `sudo systemctl stop racerd && sudo build/racerd -v`.
 
 ## Layout

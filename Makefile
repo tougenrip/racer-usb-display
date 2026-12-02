@@ -4,10 +4,10 @@
 #   make deb        build build/racer-usb-display_<version>_amd64.deb
 #   sudo make install / uninstall   install without packaging (prefix /usr/local)
 
-VERSION  := 1.0.3
+VERSION  := 1.1.0
 CC       ?= gcc
 CFLAGS   ?= -O2 -g -Wall -Wextra
-LDLIBS   := -ljpeg -lusb-1.0 -levdi -lpthread
+LDLIBS   := -ljpeg -lusb-1.0 -levdi -lpthread -lm
 PREFIX   ?= /usr/local
 BUILD    := build
 ARCH     := $(shell dpkg --print-architecture 2>/dev/null || echo amd64)
@@ -21,14 +21,14 @@ all: $(BUILD)/racerd
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/racerd: $(SRC) $(HDR) | $(BUILD)
+$(BUILD)/racerd: $(SRC) $(HDR) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -DRACERD_VERSION='"$(VERSION)"' $(SRC) $(LDLIBS) -o $@
 
 $(BUILD)/racer_enc_test: src/racer_enc.c $(HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -DRACER_ENC_TEST src/racer_enc.c -ljpeg -lpthread -o $@
 
 test: $(BUILD)/racer_enc_test
-	$(BUILD)/racer_enc_test $(BUILD)/bars_c.bin
+	$(BUILD)/racer_enc_test $(BUILD)/bars_c.bin $(BUILD)/bars_tint.bin
 	python3 tests/test_racer_encoder.py
 
 # Files as they land on the system: $(1) = staging root, $(2) = prefix, $(3) = dir for the
@@ -36,22 +36,28 @@ test: $(BUILD)/racer_enc_test
 define stage
 	install -Dm755 $(BUILD)/racerd             $(1)$(2)/bin/racerd
 	install -Dm644 data/racerd.service         $(1)$(3)/systemd/system/racerd.service
+	install -Dm755 data/racerd-nightlight      $(1)$(2)/libexec/racerd-nightlight
+	install -Dm644 data/racerd-nightlight.service $(1)$(3)/systemd/user/racerd-nightlight.service
 	install -Dm644 data/70-racer-usb-display.rules $(1)$(3)/udev/rules.d/70-racer-usb-display.rules
 	install -Dm644 data/evdi-modules-load.conf $(1)$(3)/modules-load.d/racer-usb-display.conf
 	install -Dm644 data/racerd.conf            $(1)/etc/racerd.conf
 	install -Dm644 docs/PROTOCOL.md            $(1)$(2)/share/doc/racer-usb-display/PROTOCOL.md
 	install -Dm644 README.md                   $(1)$(2)/share/doc/racer-usb-display/README.md
 	sed -i 's|/usr/bin/racerd|$(2)/bin/racerd|' $(1)$(3)/systemd/system/racerd.service
+	sed -i 's|/usr/libexec/racerd-nightlight|$(2)/libexec/racerd-nightlight|' $(1)$(3)/systemd/user/racerd-nightlight.service
 endef
 
 install: $(BUILD)/racerd
 	$(call stage,$(DESTDIR),$(PREFIX),/etc)
 	systemctl daemon-reload && udevadm control --reload && systemctl enable --now racerd
+	systemctl --global enable racerd-nightlight.service
 
 uninstall:
 	-systemctl disable --now racerd
+	-systemctl --global disable racerd-nightlight.service
 	rm -f $(PREFIX)/bin/racerd /etc/systemd/system/racerd.service /etc/udev/rules.d/70-racer-usb-display.rules \
-	      /etc/modules-load.d/racer-usb-display.conf
+	      /etc/modules-load.d/racer-usb-display.conf $(PREFIX)/libexec/racerd-nightlight \
+	      /etc/systemd/user/racerd-nightlight.service
 	rm -rf $(PREFIX)/share/doc/racer-usb-display
 	systemctl daemon-reload && udevadm control --reload
 

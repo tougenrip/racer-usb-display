@@ -8,6 +8,8 @@ if [ "$1" = configure ]; then
         systemctl daemon-reload
         systemctl enable racerd.service >/dev/null
         systemctl restart racerd.service || true
+        # Night Light helper: starts with every graphical login (takes effect at the next login)
+        systemctl --global enable racerd-nightlight.service >/dev/null 2>&1 || true
     fi
 fi
 exit 0

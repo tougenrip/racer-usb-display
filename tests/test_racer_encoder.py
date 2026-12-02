@@ -55,10 +55,29 @@ def main():
     check_c_encoder()
 
 
+def check_tinted(path):
+    """The C encoder's colour table (red halved, blue removed) must land on the right channels."""
+    from send_test import BARS
+    frame = open(path, "rb").read()
+    pos, worst = 0, 0
+    while frame[pos:pos + 4] != b"\xff\xd9\xff\xff":
+        hdr = struct.unpack_from("<I", frame, pos)[0]
+        idx, size = (hdr >> 10) & 0xFFFF, (hdr & 0x3FC) + 4
+        if idx < 60:  # first tile row covers all 8 bars
+            px = decode_with_djpeg(enc.wrap_tile_as_jfif(frame[pos + 4:pos + 4 + size]))
+            r, g, b = BARS[(idx * 32 + 16) * 8 // 1920]
+            want = (r // 2, g, 0)
+            worst = max(worst, *(abs(a - w) for a, w in zip(px[4][16], want)))
+        pos += 4 + size
+    assert worst <= 3, f"colour table applied to the wrong channels (max error {worst})"
+    print(f"ok  colour table on the right channels, max pixel error {worst}")
+
+
 def check_c_encoder():
     """Decode every tile of the C encoder's colour-bar frame with libjpeg (`make test` builds it)."""
-    bars = os.path.join(BUILD, "bars_c.bin")
-    subprocess.run([os.path.join(BUILD, "racer_enc_test"), bars], check=True, capture_output=True)
+    bars, tint = os.path.join(BUILD, "bars_c.bin"), os.path.join(BUILD, "bars_tint.bin")
+    subprocess.run([os.path.join(BUILD, "racer_enc_test"), bars, tint], check=True, capture_output=True)
+    check_tinted(tint)
     frame = open(bars, "rb").read()
     assert len(frame) % 128 == 0
     import racer_encoder as e

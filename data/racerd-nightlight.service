@@ -1,0 +1,14 @@
+[Unit]
+Description=Report GNOME Night Light to racerd (RACERTECH USB screens)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/libexec/racerd-nightlight
+# no session, no tint: racerd falls back to no Night Light
+ExecStopPost=/bin/rm -f %t/racerd-nightlight
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -14,9 +14,10 @@ RestartSec=2
 KillSignal=SIGTERM
 TimeoutStopSec=10
 
-# It only needs USB devices, the evdi DRM nodes and the evdi sysfs controls.
+# It only needs USB devices, the evdi DRM nodes and sysfs controls, and reads
+# /run/user/*/racerd-nightlight (written by the racerd-nightlight user service).
 StateDirectory=racerd
-ProtectHome=yes
+ProtectHome=read-only
 ProtectSystem=full
 PrivateTmp=yes
 NoNewPrivileges=yes
