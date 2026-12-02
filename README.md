@@ -89,3 +89,8 @@ python3 tools/probe.py           # read status and EDID from each screen (read-o
 | `tests/` | `make test`: encoder self-checks, tiles decoded with libjpeg |
 | `data/`, `packaging/` | systemd unit, udev rule, config, `.deb` metadata |
 | `docs/PROTOCOL.md` | the USB protocol and everything learned about the screen |
+
+## License
+
+MIT, see [LICENSE](LICENSE). Not affiliated with Racer Tech; "RACERTECH" is used only to name the
+hardware this driver supports.

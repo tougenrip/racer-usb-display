@@ -43,6 +43,7 @@ define stage
 	install -Dm644 data/racerd.conf            $(1)/etc/racerd.conf
 	install -Dm644 docs/PROTOCOL.md            $(1)$(2)/share/doc/racer-usb-display/PROTOCOL.md
 	install -Dm644 README.md                   $(1)$(2)/share/doc/racer-usb-display/README.md
+	install -Dm644 LICENSE                     $(1)$(2)/share/doc/racer-usb-display/copyright
 	sed -i 's|/usr/bin/racerd|$(2)/bin/racerd|' $(1)$(3)/systemd/system/racerd.service
 	sed -i 's|/usr/libexec/racerd-nightlight|$(2)/libexec/racerd-nightlight|' $(1)$(3)/systemd/user/racerd-nightlight.service
 endef
