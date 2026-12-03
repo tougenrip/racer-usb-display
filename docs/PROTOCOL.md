@@ -24,6 +24,30 @@ Windows driver `IddUSBDriver.dll` (UMDF IddCx, talks USB directly) covers the sa
 
 Power on = wait for GetStatus == 0, then SetResolution(w, h) (retry 3x).
 
+### All requests the official drivers send (complete list, 2026-12-03)
+Taken from every control transfer in the Mac app and the Windows driver's control helper
+(`FUN_180013644`: type = 0x41 for OUT, 0xC1 for IN).
+
+| Request | Dir | Len | Meaning | Used by |
+|---|---|---|---|---|
+| 0x40 | IN | 2 | status | both |
+| 0x41 | IN | 2 / 128 | EDID size / blocks | both |
+| **0x48** | IN | 1 | **brightness, 0-100 %** (verified: reads 100 at full) | Windows (private IOCTL `0xFFDC6000`) |
+| 0x49 | IN | 1 | rotation-sensor status | both |
+| 0x50 | IN | 4 | device ID | both |
+| 0x51 / 0x52 / 0x53 | IN | 1-2 | product type / features / mirror status (0x51, 0x52 stall on the S700) | both |
+| 0x58 | IN | 1 | video-wall (panel wall) status | both |
+| 0x81 | OUT | 4 | SetResolution / power | both |
+| 0x83 | OUT | 138 | SetQuantTable | both |
+| 0x84 | OUT | 1 | unknown; one value sent to all screens (private IOCTL `0xFFDCA00C`) | Windows |
+| **0x8C** | OUT | 1 | **set brightness, 0-100 %** (verified on hardware: 25 visibly dims, read back as 25) | Windows (private IOCTL `0xFFDCA004`) |
+| 0x8F | OUT | 4 | set device ID | both |
+| 0x91 | OUT | 1 | video-wall mode | both |
+
+The Windows driver pauses the picture stream while sending 0x8C (it waits for the frame in
+flight to finish), so racerd sends brightness only between frames. Neither driver has anything
+named "brightness"; the private IOCTLs are presumably used by a vendor tool that is not shipped.
+
 ## Frame format (custom, not JFIF)
 - Screen is split into **32x8 pixel tiles**, numbered row-major: `index = row * (width/32) + col`.
 - **The screen double-buffers.** Each frame is drawn into the buffer that was shown two frames ago, and then the screen flips to it. So a tile must be sent if it differs from what that buffer holds, which is the content as of two sent frames ago, not the last frame. Sending only the changes since the last frame leaves trails of old cursor positions and smeared windows.

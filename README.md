@@ -20,6 +20,8 @@ it in **Settings → Displays**, the same as any other screen.
   go out at lower JPEG quality for about 60 fps. Once motion stops, those areas are re-sent at full
   quality.
 - Screens can be plugged and unplugged at any time.
+- Brightness: the screens' firmware has a backlight setting (found in the Windows driver, not
+  exposed by the vendor). Control it from a quick-settings slider or with `racerctl`.
 - Night Light: evdi monitors have no gamma table, so GNOME can't tint them itself. A small user
   service (`racerd-nightlight`) reports GNOME's current colour temperature, and `racerd` applies
   the same warm tint to the picture before encoding.
@@ -33,7 +35,7 @@ MOK key).
 sudo apt install evdi-dkms libevdi-dev libusb-1.0-0-dev libjpeg-turbo8-dev
 make test
 make deb
-sudo apt install ./build/racer-usb-display_1.1.0_amd64.deb
+sudo apt install ./build/racer-usb-display_1.3.0_amd64.deb
 ```
 
 The package enables and starts `racerd`, loads `evdi` (and at every boot), and installs a udev
@@ -55,6 +57,37 @@ Without packaging: `make && sudo make install` (and `sudo make uninstall`).
 
 Apply changes with `sudo systemctl restart racerd`.
 
+## Brightness
+
+The screens have a backlight setting in their firmware (0-100 %). The vendor never exposed it;
+it was found in the Windows driver (see [docs/PROTOCOL.md](docs/PROTOCOL.md)). GNOME's own slider
+only controls the laptop panel, so racer-usb-display adds its own:
+
+- **Quick settings:** the "USB Screens" slider sets both screens; its menu (the arrow) has a
+  slider per screen, labelled left/right by your layout. It comes with the package as the
+  GNOME 50 extension `racer-brightness@racer-usb-display`. Turn it on once, then log out and
+  back in (GNOME on Wayland only picks up newly installed extensions at login):
+
+  ```bash
+  gnome-extensions enable racer-brightness@racer-usb-display
+  ```
+
+- **Command line**, no sudo needed:
+
+  ```bash
+  racerctl brightness            # each screen's port, connector and brightness
+  racerctl brightness 40         # all screens to 40 %
+  racerctl brightness 1-11.1 70  # one screen
+  ```
+
+The physical buttons keep working, and both always show the screen's current value.
+
+Both talk to `racerd` through `/run/racerd/control` (one text command per connection:
+`list`, or `set <port|all> <0-100>`). `racerd` also answers standard DDC/CI brightness
+(VCP 0x10) on each screen's I2C bus, so tools that send DDC/CI directly work too. `ddcutil` (and
+desktops built on it, such as KDE) currently won't: it rejects evdi's I2C buses during its own
+detection, before any DDC/CI is sent.
+
 ## Troubleshooting
 
 ```bash
@@ -66,7 +99,12 @@ python3 tools/probe.py           # read status and EDID from each screen (read-o
 
 - **Screen detected but black:** check that it is enabled in Settings → Displays and save the
   layout once (Apply, then Keep Changes). Without a saved layout, GNOME may leave new screens off
-  after they reconnect. After the service restarts, it can take up to a minute to switch them back on.
+  after they reconnect.
+- **A screen stays dark after a restart or replug until you move the mouse onto it:** evdi
+  tells racerd a screen's mode only at the desktop's next frame for that screen, and GNOME
+  doesn't redraw a screen where nothing changed. The bundled GNOME extension (see Brightness)
+  notices a screen in this state and makes GNOME redraw, so it comes on within a few seconds.
+  `racerctl brightness` shows such a screen as `waiting`.
 - **Two screens swapped places:** the screens report identical EDIDs, so the desktop tells them
   apart only by connector name (`DVI-I-1`, `DVI-I-2`). `racerd` keeps each USB port on the same
   evdi device, recorded in `/var/lib/racerd/ports` (`<usb port> evdi.N` per line). To swap them

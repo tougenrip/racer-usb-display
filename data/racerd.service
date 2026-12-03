@@ -17,6 +17,7 @@ TimeoutStopSec=10
 # It only needs USB devices, the evdi DRM nodes and sysfs controls, and reads
 # /run/user/*/racerd-nightlight (written by the racerd-nightlight user service).
 StateDirectory=racerd
+RuntimeDirectory=racerd
 ProtectHome=read-only
 ProtectSystem=full
 PrivateTmp=yes

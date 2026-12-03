@@ -3,10 +3,13 @@
  * carrying the screen's own EDID; the desktop renders into it, and changed 32x8 tiles are
  * JPEG-encoded and sent over USB. Screens can be plugged and unplugged at any time.
  * SIGTERM/SIGINT power the screens off. Protocol: docs/PROTOCOL.md */
+#define _GNU_SOURCE /* accept4 */
 #include <ctype.h>
 #include <dirent.h>
 #include <math.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -28,6 +31,7 @@
 #define MAX_EVDI 32 /* /dev/dri/cardN indices scanned for evdi devices */
 #define CONF_PATH "/etc/racerd.conf"
 #define STATE_PATH "/var/lib/racerd/ports" /* see load_assignments() */
+#define CONTROL_PATH "/run/racerd/control" /* see control_thread(); used by racerctl and the GNOME slider */
 #ifndef RACERD_VERSION
 #define RACERD_VERSION "dev"
 #endif
@@ -61,6 +65,9 @@ struct screen {
     int out_idx, tx_idx, tx_busy, tx_rc, tx_quit;
     int dev_q; /* quality table the screen currently has */
     int nl_seen; /* Night Light generation this screen's encoder has (see nightlight_poll) */
+    int bright_pending;   /* brightness 0-100 to send between frames, -1 = none (see on_ddcci) */
+    uint8_t ddc_reply[40]; /* DDC/CI reply for the host's next read */
+    int ddc_reply_len;
     size_t tx_len;
     struct evdi_rect rects[16];
 };
@@ -369,10 +376,91 @@ static void on_cursor_move(struct evdi_cursor_move m, void *user)
     s->cur_dirty = 1;
 }
 
+/* ---- brightness over DDC/CI ----
+ * The screens' firmware has a backlight setting the official Windows driver exposes privately:
+ * vendor request 0x48 reads it, 0x8C sets it, as a percentage 0-100. evdi gives each virtual
+ * monitor an I2C bus and forwards DDC/CI traffic (address 0x37) to us, so we answer the standard
+ * MCCS brightness control (VCP 0x10). ddcutil, desktop brightness sliders built on it, and KDE
+ * then work on these screens like on any monitor. evdi waits only 50 ms for each answer, so a
+ * new value is queued and sent between frames by the screen thread (as the Windows driver does). */
+#define DDC_HOST 0x51    /* host address in DDC/CI packets */
+#define DDC_DISPLAY 0x6E /* display address (0x37 << 1) */
+static const char ddc_caps[] = "(prot(monitor)type(lcd)model(S700)cmds(01 02 03 F3)vcp(10)mccs_ver(2.1))";
+
+/* Queue a display-to-host DDC/CI message: 0x6E, 0x80|length, payload, checksum. */
+static void ddc_reply(struct screen *s, const uint8_t *payload, int n)
+{
+    uint8_t *r = s->ddc_reply, chk = 0x50; /* replies are checksummed with the 0x50 "virtual host" */
+    r[0] = DDC_DISPLAY, r[1] = (uint8_t)(0x80 | n);
+    memcpy(r + 2, payload, (size_t)n);
+    for (int i = 0; i < n + 2; i++)
+        chk ^= r[i];
+    r[n + 2] = chk;
+    s->ddc_reply_len = n + 3;
+}
+
+static int read_brightness(struct screen *s)
+{
+    unsigned char b = 0;
+    return ctrl(s, 0xC1, 0x48, 0, &b, 1) == 1 ? b : -1;
+}
+
+static void on_ddcci(struct evdi_ddcci_data d, void *user)
+{
+    struct screen *s = user;
+    if (d.flags & 0x0001) { /* I2C read: hand over the queued reply (or the "null message") */
+        uint8_t buf[64] = {DDC_DISPLAY, 0x80, 0xBE};
+        uint32_t len = d.buffer_length < sizeof buf ? d.buffer_length : sizeof buf;
+        if (s->ddc_reply_len)
+            memcpy(buf, s->ddc_reply, (size_t)s->ddc_reply_len < len ? (size_t)s->ddc_reply_len : len);
+        s->ddc_reply_len = 0;
+        evdi_ddcci_response(s->ev, buf, len, true);
+        return;
+    }
+    const uint8_t *b = d.buffer;
+    int n = (int)d.buffer_length, len = n >= 2 ? b[1] & 0x7F : 0;
+    uint8_t chk = DDC_DISPLAY;
+    for (int i = 0; i < 2 + len && i < n; i++)
+        chk ^= b[i];
+    if (n >= 3 + len && b[0] == DDC_HOST && (b[1] & 0x80) && chk == b[2 + len] && len >= 1) {
+        const uint8_t *c = b + 2;
+        if (c[0] == 0x01 && len >= 2) { /* Get VCP feature */
+            int cur = c[1] == 0x10 ? read_brightness(s) : -1; /* live: the buttons change it too */
+            uint8_t r[8] = {0x02, cur < 0, c[1], 0x00, 0, cur < 0 ? 0 : 100, 0, (uint8_t)(cur < 0 ? 0 : cur)};
+            ddc_reply(s, r, 8);
+        } else if (c[0] == 0x03 && len >= 4 && c[1] == 0x10) { /* Set VCP feature: brightness */
+            int v = c[2] << 8 | c[3];
+            __atomic_store_n(&s->bright_pending, v > 100 ? 100 : v, __ATOMIC_SEQ_CST);
+        } else if (c[0] == 0xF3 && len >= 3) { /* capabilities, 32-byte fragments */
+            int off = c[1] << 8 | c[2], rest = (int)sizeof ddc_caps - 1 - off, k = rest < 0 ? 0 : rest > 32 ? 32 : rest;
+            uint8_t r[35] = {0xE3, c[1], c[2]};
+            if (k)
+                memcpy(r + 3, ddc_caps + off, (size_t)k);
+            ddc_reply(s, r, 3 + k);
+        }
+    }
+    evdi_ddcci_response(s->ev, b, d.buffer_length, true); /* evdi wants a same-sized answer to writes too */
+}
+
+/* Called by the screen thread: send a queued brightness between frames. */
+static void apply_brightness(struct screen *s)
+{
+    int pending = __atomic_exchange_n(&s->bright_pending, -1, __ATOMIC_SEQ_CST);
+    if (pending < 0)
+        return;
+    unsigned char v = (unsigned char)pending;
+    wait_idle(s); /* never in the middle of a frame */
+    if (ctrl(s, 0x41, 0x8C, 0, &v, 1) == 1)
+        printf("screen %s: brightness %d%%\n", s->name, v);
+    else
+        fprintf(stderr, "screen %s: setting brightness failed\n", s->name);
+}
+
 static struct evdi_event_context evctx = {.dpms_handler = on_dpms, .mode_changed_handler = on_mode,
                                           .update_ready_handler = on_update_ready,
                                           .cursor_set_handler = on_cursor_set,
-                                          .cursor_move_handler = on_cursor_move};
+                                          .cursor_move_handler = on_cursor_move,
+                                          .ddcci_data_handler = on_ddcci};
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
@@ -385,6 +473,7 @@ static void *screen_loop(void *arg)
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
     while (!stop && !s->dead) {
+        apply_brightness(s);
         if (s->powered && s->fb && !s->waiting) {
             if (evdi_request_update(s->ev, 1))
                 send_frame(s);
@@ -575,6 +664,7 @@ static void screen_start(libusb_device *dev)
         return;
     }
     struct screen *s = calloc(1, sizeof *s);
+    s->bright_pending = -1;
     s->dev = libusb_ref_device(dev);
     uint8_t ports[8];
     int np = libusb_get_port_numbers(dev, ports, sizeof ports), n;
@@ -647,8 +737,11 @@ static int LIBUSB_CALL on_hotplug(libusb_context *c, libusb_device *dev, libusb_
     return 0;
 }
 
+static pthread_mutex_t screens_mu = PTHREAD_MUTEX_INITIALIZER; /* screens[] vs the control socket */
+
 static void handle_hotplug_queue(void)
 {
+    pthread_mutex_lock(&screens_mu);
     for (int i = 0; i < hpq_n; i++) {
         libusb_device *dev = hpq[i].dev;
         int slot = 0;
@@ -664,6 +757,102 @@ static void handle_hotplug_queue(void)
         libusb_unref_device(dev);
     }
     hpq_n = 0;
+    pthread_mutex_unlock(&screens_mu);
+}
+
+/* ---- control socket: brightness for racerctl and the GNOME quick-settings slider ----
+ * One text command per connection:
+ *   list                      -> "<port> <brightness 0-100 or -1> <connector> <waiting|on|off>"
+ *                                per screen, then "end"
+ *   set <port|all> <0-100>    -> "ok <screens changed>" or "error <reason>"
+ * Open to all local users (like the screen's own buttons); requests are short and bounded. */
+static void connector_name(int card, char out[32])
+{
+    char dir[64], prefix[16];
+    snprintf(dir, sizeof dir, "/sys/class/drm/card%d", card);
+    snprintf(prefix, sizeof prefix, "card%d-", card);
+    snprintf(out, 32, "?");
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *de;
+    while ((de = readdir(d)))
+        if (!strncmp(de->d_name, prefix, strlen(prefix))) {
+            snprintf(out, 32, "%.31s", de->d_name + strlen(prefix));
+            break;
+        }
+    closedir(d);
+}
+
+static void control_request(int fd, char *req)
+{
+    char reply[1024], target[40];
+    int n = 0, val;
+    req[strcspn(req, "\r\n")] = 0;
+    pthread_mutex_lock(&screens_mu);
+    if (!strcmp(req, "list")) {
+        for (int i = 0; i < MAX_SCREENS && n < (int)sizeof reply - 80; i++)
+            if (screens[i] && screens[i]->ev && !screens[i]->dead) {
+                char conn[32];
+                connector_name(screens[i]->evdi_idx, conn);
+                /* waiting = connected, but the desktop hasn't committed a frame since (evdi reports the
+                 * mode only then); GNOME doesn't redraw an unchanged screen, so the extension nudges it */
+                const char *state = !screens[i]->fb ? "waiting" : screens[i]->powered ? "on" : "off";
+                n += snprintf(reply + n, sizeof reply - n, "%s %d %s %s\n", screens[i]->name,
+                              read_brightness(screens[i]), conn, state);
+            }
+        n += snprintf(reply + n, sizeof reply - n, "end\n");
+    } else if (sscanf(req, "set %39s %d", target, &val) == 2 && val >= 0 && val <= 100) {
+        int changed = 0;
+        for (int i = 0; i < MAX_SCREENS; i++)
+            if (screens[i] && !screens[i]->dead && (!strcmp(target, "all") || !strcmp(target, screens[i]->name))) {
+                __atomic_store_n(&screens[i]->bright_pending, val, __ATOMIC_SEQ_CST);
+                changed++;
+            }
+        if (changed)
+            n = snprintf(reply, sizeof reply, "ok %d\n", changed);
+        else
+            n = snprintf(reply, sizeof reply, "error no screen '%s'\n", target);
+    } else
+        n = snprintf(reply, sizeof reply, "error usage: list | set <port|all> <0-100>\n");
+    pthread_mutex_unlock(&screens_mu);
+    if (write(fd, reply, (size_t)n) < 0) { /* client went away: nothing to do */
+    }
+}
+
+static void *control_thread(void *arg)
+{
+    (void)arg;
+    int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", CONTROL_PATH);
+    mkdir("/run/racerd", 0755); /* systemd's RuntimeDirectory normally made it */
+    unlink(CONTROL_PATH);
+    if (ls < 0 || bind(ls, (struct sockaddr *)&addr, sizeof addr) || chmod(CONTROL_PATH, 0666) || listen(ls, 8)) {
+        fprintf(stderr, "racerd: control socket %s: %s (brightness commands unavailable)\n", CONTROL_PATH,
+                strerror(errno));
+        return NULL;
+    }
+    while (!stop) {
+        struct pollfd p = {ls, POLLIN, 0};
+        if (poll(&p, 1, 500) <= 0)
+            continue;
+        int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+        if (fd < 0)
+            continue;
+        struct timeval tv = {1, 0}; /* a silent client can't hold the thread */
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        char req[128];
+        ssize_t r = read(fd, req, sizeof req - 1);
+        if (r > 0) {
+            req[r] = 0;
+            control_request(fd, req);
+        }
+        close(fd);
+    }
+    close(ls);
+    unlink(CONTROL_PATH);
+    return NULL;
 }
 
 /* /etc/racerd.conf: "key = value" lines, '#' comments. */
@@ -804,6 +993,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "cannot register for USB hotplug events\n");
         return 1;
     }
+    pthread_t ctl;
+    pthread_create(&ctl, NULL, control_thread, NULL);
     printf("racerd: waiting for screens\n");
     while (!stop) {
         struct timeval tv = {0, 250000};
@@ -814,12 +1005,15 @@ int main(int argc, char **argv)
             nightlight_poll();
     }
     libusb_hotplug_deregister_callback(ctx, hp);
+    pthread_join(ctl, NULL);
+    pthread_mutex_lock(&screens_mu);
     for (int i = 0; i < MAX_SCREENS; i++)
         if (screens[i]) {
             struct screen *s = screens[i];
             screens[i] = NULL;
             screen_stop(s, 0); /* power_off is a no-op or harmless failure if it is gone */
         }
+    pthread_mutex_unlock(&screens_mu);
     libusb_exit(ctx);
     printf("racerd: stopped\n");
     return 0;

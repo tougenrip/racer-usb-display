@@ -1,0 +1,7 @@
+{
+  "uuid": "racer-brightness@racer-usb-display",
+  "name": "RACERTECH USB Screen Brightness",
+  "description": "Brightness sliders in quick settings for RACERTECH USB DISP screens driven by racerd (racer-usb-display).",
+  "shell-version": ["50"],
+  "url": "https://github.com/tougenrip/racer-usb-display"
+}
